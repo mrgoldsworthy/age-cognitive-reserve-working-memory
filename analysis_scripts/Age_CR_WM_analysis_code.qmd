@@ -1,0 +1,515 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+---
+
+# Set up
+
+## Load packages
+
+```{r}
+library(tidyverse)
+library(rstanarm)
+library(emmeans)
+library(bayestestR)
+library(psych)
+library(loo)
+library(patchwork)
+library(tidybayes)
+library(ggdist)
+```
+
+## Load data frames containing all results
+
+```{r}
+df1 <- read.csv("~/Desktop/Supervision/PhD/Vic/Drafts/Study1/data_exp1.csv")
+df1$load <- as.factor(df1$load)
+
+df2 <- read.csv("~/Desktop/Supervision/PhD/Vic/Drafts/Study1/data_exp2.csv")
+df2$load <- as.factor(df2$load)
+```
+
+Colour scheme for plots
+
+```{r}
+age_colours <- c("younger" = "#E67E22", "older" = "#2E5187")
+condition_colours <- c("maintenance" = "#2A9D8F", "manipulation" = "#E76F51")
+```
+
+# Experiment 1
+
+## Test for effects of age and set size
+
+```{r}
+# Full model with interaction between age group and set size
+exp_1_int <- stan_lmer(mean_error ~ load * age_group + (1 | participant_id), 
+                       data = df1, chains = 4, iter = 10000)
+
+# Main effects only
+exp_1_main <- update(exp_1_int, formula = mean_error ~ load + age_group + (1 | participant_id))
+
+# LOO with Pareto k refitting
+loo_1_int <- loo(exp_1_int, k_threshold = 0.7)
+loo_1_main <- loo(exp_1_main, k_threshold = 0.7)
+
+# Compare
+loo_compare(loo_1_main, loo_1_int)
+
+# Posterior summary of interaction model
+describe_posterior(exp_1_int,
+                   estimate = "median", dispersion = TRUE,
+                   ci = .95, ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   bf_prior = exp_1_int)
+
+# post hoc tests - age differences at each set size
+emm1_age_load <- emmeans(exp_1_int, ~ age_group | load)
+contrasts_load_age <- pairs(emm1_age_load)
+
+rope_value1<-0.1*sd(df1$mean_error)
+
+describe_posterior(contrasts_load_age,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95,
+                   ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_value1, rope_value1))
+
+```
+
+## Plot age by set size interaction
+
+```{r}
+exp1_age_load_plot <- as.data.frame(emm1_age_load) %>%
+  rename(
+    median = emmean,
+    lower  = lower.HPD,
+    upper  = upper.HPD
+  )
+
+exp1_age_load <- ggplot(exp1_age_load_plot, aes(x = factor(load), y = median,
+                               colour = age_group, group = age_group)) +
+  geom_line(size = 1.25, position = position_dodge(0.2)) +
+  geom_point(size = 3, position = position_dodge(0.2)) +
+  geom_errorbar(aes(ymin = lower, ymax = upper),
+                position = position_dodge(0.2), width = 0.2, size = 1) +
+  scale_y_continuous(name = "Task Errors", breaks = seq(0, 3, by = 0.5)) +
+  scale_colour_manual(
+  values = age_colours,
+  labels = c("Younger", "Older"),
+  breaks = c("younger", "older")) +
+  labs(x = "Set Size", colour = "Age Group") +
+  theme_classic() +
+  theme(text = element_text(size = 16),
+        axis.text.x = element_text(color = "black"),
+        axis.text.y = element_text(color = "black"),
+        axis.title = element_text(color = "black"),
+        axis.line = element_line(size = 1),
+        axis.ticks = element_line(size = 1),
+        plot.title = element_text(hjust = 0.5),
+        legend.position = "bottom",
+        aspect.ratio = 1)
+
+exp1_age_load
+```
+
+## Experiment 1: Test for effect of CR proxy
+
+```{r}
+# Full model with interaction - older adults only
+CR_composite_exp1_int <- stan_lmer(mean_error ~ CR1_composite * load 
+                                   + age + (1 | participant_id),
+                                   data = filter(df1, age_group == "older"),
+                                   chains = 4, iter = 10000)
+
+# Main effects only
+CR_composite_exp1_main <- update(CR_composite_exp1_int, 
+                                 formula = mean_error ~ CR1_composite + load + age + 
+                                   (1 | participant_id))
+
+# LOO with Pareto k refitting
+loo_CR_int <- loo(CR_composite_exp1_int, k_threshold = 0.7)
+loo_CR_main <- loo(CR_composite_exp1_main, k_threshold = 0.7)
+
+# Compare models
+loo_compare(loo_CR_main, loo_CR_int)
+
+# Posterior summary of interaction model
+describe_posterior(CR_composite_exp1_int,
+                   estimate = "median", dispersion = TRUE,
+                   ci = .95, ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   bf_prior = CR_composite_exp1_int)
+
+# Estimate slopes of CR composite at each set size
+comp_slopes <- emtrends(CR_composite_exp1_int, 
+                        ~ load, 
+                        var = "CR1_composite")
+
+# Calculate mean error for older adults to set ROPE limits
+mean_error_older <- with(filter(df1, age_group == "older"), 
+                         mean(mean_error, na.rm = TRUE))
+
+rope_range_cr1 <- 0.1 * mean_error_older
+
+# Describe posterior of CR slopes 
+describe_posterior(comp_slopes,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95, ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_range_cr1, rope_range_cr1))
+```
+
+## Plot CR composite by load effect
+
+```{r}
+make_load_plot <- function(load_val, draws_summary, x_var, show_y = FALSE, show_x = TRUE, x_lab = NULL) {
+  
+  if (is.null(x_lab)) x_lab <- x_var
+  
+  ggplot() +
+    stat_lineribbon(
+      data = filter(draws_summary, load == load_val),
+      aes(x = !!sym(x_var), y = .epred),
+      .width = 0.95, alpha = 0.2, fill = "grey", colour = "black",
+      linewidth = 1
+    ) +
+    geom_point(
+      data = filter(df1, age_group == "older", load == load_val),
+      aes(x = !!sym(x_var), y = mean_error),
+      size = 2, colour = "navy"
+    ) +
+    scale_y_continuous(
+      name = if (show_y) "Task Errors" else NULL,
+      breaks = seq(0, 4, by = 1)
+    ) +
+    coord_cartesian(ylim = c(-0.5, 4.5)) +
+    labs(x = if (show_x) x_lab else NULL, title = paste("Set Size", load_val)) +
+    theme_minimal() +
+    theme(
+      text = element_text(size = 16),
+      axis.text = element_text(color = "black"),
+      axis.text.x = if (show_x) element_text(color = "black") else element_blank(),
+      axis.ticks.x = if (show_x) element_line(color = "black") else element_blank(),
+      axis.line = element_line(color = "black", linewidth = 1),
+      axis.ticks.y = element_line(color = "black", linewidth = 1),
+      panel.grid = element_blank(),
+      plot.title = element_text(hjust = 0.5, size = 16)
+    )
+}
+
+x_var <- "CR1_composite"
+x_lab <- "CR Composite"
+
+draws_summary <- filter(df1, age_group == "older") %>%
+  modelr::data_grid(
+    CR1_composite = seq(min(CR1_composite, na.rm = TRUE),
+                        max(CR1_composite, na.rm = TRUE),
+                        length.out = 100),
+    load = unique(load),
+    age  = mean(age, na.rm = TRUE)
+  ) %>%
+  add_epred_draws(CR_composite_exp1_int, re_formula = NA)
+
+p2 <- make_load_plot(2, draws_summary, x_var, show_y = TRUE, show_x = FALSE, x_lab = x_lab)
+p3 <- make_load_plot(3, draws_summary, x_var, show_x = FALSE, x_lab = x_lab)
+p4 <- make_load_plot(4, draws_summary, x_var, show_y = TRUE, x_lab = x_lab)
+p5 <- make_load_plot(5, draws_summary, x_var, x_lab = x_lab)
+p6 <- make_load_plot(6, draws_summary, x_var, show_y = TRUE, x_lab = x_lab)
+
+CR_panel <- (p2 | p3) / (p4 | p5) | p6
+```
+
+## Create Figure 2
+
+```{r}
+CR_panel <- wrap_plots(p2, p3, p4, p5, ncol = 2) | p6
+
+Figure2 <- ((exp1_age_load + theme(aspect.ratio = NULL)) | CR_panel) +
+  plot_layout(widths = c(1, 2)) +
+  plot_annotation(
+    tag_levels = list(c("A", "B")),
+    theme = theme(plot.tag = element_text(size = 20, face = "bold"))
+  )
+
+Figure2
+```
+
+# Experiment 2
+
+## Test for effects of age group, set size and condition.
+
+```{r}
+# Full model with 3-way interaction
+exp_2_full <- stan_lmer(mean_error ~ condition * load * age_group + (1 | participant_id), 
+                        data = df2, chains = 4, iter = 10000)
+
+# Model with all 2-way interactions, no 3-way
+exp_2_2way <- update(exp_2_full, formula = mean_error ~ 
+                       (condition + load + age_group)^2 + (1 | participant_id))
+
+# Main effects only
+exp_2_main <- update(exp_2_full, formula = mean_error ~ 
+                       condition + load + age_group + (1 | participant_id))
+
+# LOO with Pareto k refitting
+loo_full <- loo(exp_2_full, k_threshold = 0.7)
+loo_2way <- loo(exp_2_2way, k_threshold = 0.7)
+loo_main <- loo(exp_2_main, k_threshold = 0.7)
+
+# Three-way comparison table
+loo_compare(loo_main, loo_2way, loo_full)
+
+# Direct pairwise comparisons for complete reporting
+loo_compare(loo_main, loo_2way)   # main vs 2-way
+loo_compare(loo_2way, loo_full)   # 2-way vs full (3-way)
+
+
+rope_value2<-0.1*sd(df2$mean_error)
+
+# For age x load interaction
+emm_age_load2 <- emmeans(exp_2_2way, ~ age_group | load)
+contrasts_age_load <- pairs(emm_age_load2)
+describe_posterior(contrasts_age_load,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95,
+                   ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_value2, rope_value2))
+
+# For condition × age interaction
+# between group
+emm_cond_age <- emmeans(exp_2_2way, ~ age_group | condition)
+contrasts_cond_age <- pairs(emm_cond_age)
+describe_posterior(contrasts_cond_age,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95,
+                   ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_value2, rope_value2))
+
+# within group
+emm_cond_age <- emmeans(exp_2_2way, ~ condition | age_group)
+contrasts_cond_age <- pairs(emm_cond_age)
+describe_posterior(contrasts_cond_age,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95,
+                   ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_value2, rope_value2))
+
+# For condition × load interaction
+emm_cond_load <- emmeans(exp_2_2way, ~ condition | load)
+contrasts_cond_load <- pairs(emm_cond_load)
+describe_posterior(contrasts_cond_load,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95,
+                   ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_value2, rope_value2))
+```
+
+## Plot age group by set size by condition (3A)
+
+```{r}
+emm2_age_load_cond <- emmeans(exp_2_full, 
+                               ~ age_group * load * condition,
+                               epred = TRUE)
+
+exp2_age_load_cond_plot <- as.data.frame(emm2_age_load_cond) %>%
+  rename(median = emmean, lower = lower.HPD, upper = upper.HPD) %>%
+  mutate(
+    load      = factor(load),
+    age_group = factor(age_group, levels = c("younger", "older")),
+    condition = factor(condition, levels = c("maintenance", "manipulation")),
+    group     = paste(age_group, condition, sep = ".")
+  )
+
+four_colours <- c(
+  "younger.maintenance"  = "#FDCB8E",
+  "younger.manipulation" = "#E67E22",
+  "older.maintenance"    = "#A8C8E8",
+  "older.manipulation"   = "#2E5187"
+)
+
+age_cond_load_plot <- ggplot(exp2_age_load_cond_plot,
+       aes(x = load, y = median, colour = group, group = group)) +
+  geom_line(size = 1.25, position = position_dodge(0.3)) +
+  geom_point(size = 4,   position = position_dodge(0.3)) +
+  geom_errorbar(aes(ymin = lower, ymax = upper),
+                position = position_dodge(0.3), width = 0.2, size = 1) +
+  scale_colour_manual(
+    values = four_colours,
+    labels = c("Older – Maintenance", "Older – Manipulation",
+               "Younger – Maintenance", "Younger – Manipulation")
+  ) +
+  scale_y_continuous(name = "Task Errors", breaks = seq(0, 3, by = 0.5)) +
+  labs(x = "Set Size", colour = NULL) +
+  theme_classic() +
+  theme(
+    text            = element_text(size = 16),
+    axis.text       = element_text(color = "black"),
+    axis.title      = element_text(color = "black"),
+    axis.line       = element_line(size = 1),
+    axis.ticks      = element_line(size = 1),
+    legend.position = "right",
+    aspect.ratio    = 1
+  )
+```
+
+## Plot manipulation cost (3B)
+
+```{r}
+exp2_manip_cost_plot <- pairs(emm_cond_age, reverse = TRUE) %>%
+  as.data.frame() %>%
+  mutate(age_group = factor(age_group, levels = c("younger", "older"))) %>%
+  rename(median = estimate, lower = lower.HPD, upper = upper.HPD)
+
+exp2_manip_cost <- ggplot(exp2_manip_cost_plot, aes(x = age_group, y = median, colour = age_group)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_point(size = 4) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.2, size = 1.25) +
+  scale_y_continuous(name = "Manipulation Cost",
+                     limits = c(0, NA),
+                     expand = expansion(mult = c(0, 0.05))) +
+  scale_colour_manual(values = age_colours) +
+  scale_x_discrete(labels = c("Younger", "Older")) +
+  labs(x = "Age Group") +
+  guides(colour = "none") +
+  theme_classic() +
+  theme(text = element_text(size = 16),
+        axis.text.x = element_text(color = "black"),
+        axis.text.y = element_text(color = "black"),
+        axis.title = element_text(color = "black"),
+        axis.line = element_line(size = 1),
+        axis.ticks = element_line(size = 1),
+        plot.title = element_text(hjust = 0.5))
+
+exp2_manip_cost
+```
+
+## Test effect of CR composite
+
+```{r}
+# Full model with 3-way interaction
+CR_composite_exp2 <- stan_lmer(mean_error ~ CR2_composite * load * condition + 
+                                age + (1 | participant_id), 
+                               data = filter(df2, age_group == "older"),
+                               chains = 4, iter = 10000)
+
+# Model with all 2-way interactions, no 3-way
+CR_composite_exp2_2way <- update(CR_composite_exp2, formula = mean_error ~ 
+                                   (CR2_composite + load + condition)^2 + age + (1 | participant_id))
+
+# Main effects only
+CR_composite_exp2_main <- update(CR_composite_exp2, formula = mean_error ~ 
+                                   CR2_composite + load + condition + age + (1 | participant_id))
+
+# LOO with Pareto k refitting
+loo_CR2_full <- loo(CR_composite_exp2, k_threshold = 0.7)
+loo_CR2_2way <- loo(CR_composite_exp2_2way, k_threshold = 0.7)
+loo_CR2_main <- loo(CR_composite_exp2_main, k_threshold = 0.7)
+
+# Three-way comparison table
+loo_compare(loo_CR2_main, loo_CR2_2way, loo_CR2_full)
+
+# pairwise comparisons for complete reporting
+loo_compare(loo_CR2_main, loo_CR2_2way)   # main vs 2-way
+loo_compare(loo_CR2_2way, loo_CR2_full)   # 2-way vs full (3-way)
+
+# Posterior summary
+cond_slopes <- emtrends(CR_composite_exp2, 
+                        ~ condition, 
+                        var = "CR2_composite")
+
+# get mean error only for older adults to set rope range
+mean_error_older <- with(filter(df2, age_group == "older"), 
+                         mean(mean_error, na.rm = TRUE))
+
+rope_range_cr2 <- 0.1 * mean_error_older
+
+describe_posterior(cond_slopes,
+                   estimate = "median",
+                   dispersion = TRUE,
+                   ci = .95, ci_method = "hdi",
+                   test = c("p_direction", "ROPE"),
+                   rope_range = c(-rope_range_cr2, rope_range_cr2))
+
+```
+
+## Plot CR composite by condition
+
+```{r}
+x_var <- "CR2_composite"
+x_lab <- "CR Composite"
+
+older_data <- filter(df2, age_group == "older")
+
+pred_grid <- older_data %>%
+  modelr::data_grid(
+    CR2_composite = seq(min(CR2_composite, na.rm = TRUE),
+                        max(CR2_composite, na.rm = TRUE),
+                        length.out = 100),
+    condition = unique(condition),
+    load      = unique(load),
+    age       = mean(age, na.rm = TRUE)
+  )
+
+# Average over set size within each draw, then summarise
+draws_avg <- pred_grid %>%
+  add_epred_draws(CR_composite_exp2, re_formula = NA) %>%
+  group_by(CR2_composite, condition, .draw) %>%
+  summarise(.epred = mean(.epred), .groups = "drop")
+
+# Participant-level fitted values averaged over set size
+participant_fitted <- older_data %>%
+  add_epred_draws(CR_composite_exp2, re_formula = NA) %>%
+  group_by(participant_id, condition, CR2_composite, .draw) %>%
+  summarise(.epred = mean(.epred), .groups = "drop") %>%
+  group_by(participant_id, condition, CR2_composite) %>%
+  summarise(fitted = median(.epred), .groups = "drop")
+
+CR_exp2_plot <- ggplot() +
+  stat_lineribbon(
+    data = draws_avg,
+    aes(x = CR2_composite, y = .epred, colour = condition, fill = condition),
+    .width = 0.95, alpha = 0.2, linewidth = 1
+  ) +
+  geom_point(
+    data = participant_fitted,
+    aes(x = CR2_composite, y = fitted, colour = condition),
+    size = 2
+  ) +
+  scale_colour_manual(values = condition_colours,
+                      labels = c("Maintenance", "Manipulation")) +
+  scale_fill_manual(values = condition_colours,
+                    labels = c("Maintenance", "Manipulation")) +
+  scale_y_continuous(name = "Task Errors", breaks = seq(0, 4, by = 0.5)) +
+  labs(x = x_lab, colour = "Condition", fill = "Condition") +
+  theme_minimal() +
+  theme(
+    text = element_text(size = 16),
+    axis.text = element_text(color = "black"),
+    axis.line = element_line(color = "black", linewidth = 1),
+    axis.ticks = element_line(color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    legend.position = "bottom"
+  )
+
+CR_exp2_plot
+```
+
+## Create Figure 3
+
+```{r}
+Figure3 <- ((age_cond_load_plot | exp2_manip_cost) / CR_exp2_plot) + plot_annotation(tag_levels = "A")
+
+Figure3
+```
